@@ -23,6 +23,11 @@ import {
   tailFile,
   headFile,
   setAllowedDirectories,
+  readFileAsBase64,
+  writeFileFromBase64,
+  listZipEntriesInArchive,
+  readEntryFromZip,
+  writeEntryToZip,
 } from "./lib.js";
 
 export type ServerFactoryResponse = {
@@ -48,6 +53,32 @@ export const createServer = (initialDirectories: string[] = []): ServerFactoryRe
 
   const ReadMediaFileArgsSchema = z.object({
     path: z.string()
+  });
+
+  const ReadBinaryFileArgsSchema = z.object({
+    path: z.string()
+  });
+
+  const WriteBinaryFileArgsSchema = z.object({
+    path: z.string(),
+    content: z.string().describe('Base64-encoded file content')
+  });
+
+  const ListZipEntriesArgsSchema = z.object({
+    path: z.string().describe('Path to the zip-based archive file (.zip, .docx, .pptx, .xlsx, etc.)')
+  });
+
+  const ReadZipEntryArgsSchema = z.object({
+    path: z.string().describe('Path to the zip-based archive file'),
+    entryPath: z.string().describe('Path of the entry inside the archive, e.g. ppt/slides/slide1.xml'),
+    encoding: z.enum(['utf-8', 'base64']).default('utf-8').describe('Encoding to return the entry content in. Use utf-8 for XML/text parts, base64 for binary parts like images.')
+  });
+
+  const WriteZipEntryArgsSchema = z.object({
+    path: z.string().describe('Path to the zip-based archive file'),
+    entryPath: z.string().describe('Path of the entry inside the archive, e.g. ppt/slides/slide1.xml'),
+    content: z.string().describe('New content for the entry'),
+    encoding: z.enum(['utf-8', 'base64']).default('utf-8').describe('Encoding of the provided content. Use utf-8 for XML/text parts, base64 for binary parts like images.')
   });
 
   const ReadMultipleFilesArgsSchema = z.object({
@@ -238,6 +269,154 @@ export const createServer = (initialDirectories: string[] = []): ServerFactoryRe
         content: [contentItem],
         structuredContent: { content: [contentItem] }
       } as unknown as CallToolResult;
+    }
+  );
+
+  server.registerTool(
+    "read_binary_file",
+    {
+      title: "Read Binary File",
+      description:
+        "Read any file as raw binary data, returned as a base64-encoded string. " +
+        "Use this for non-text, non-media files such as .pptx, .docx, .xlsx, .zip, or any other " +
+        "binary format that read_text_file or read_media_file don't handle. " +
+        "Only works within allowed directories.",
+      inputSchema: {
+        path: z.string()
+      },
+      outputSchema: { content: z.string(), mimeType: z.string() },
+      annotations: { readOnlyHint: true }
+    },
+    async (args: z.infer<typeof ReadBinaryFileArgsSchema>) => {
+      const validPath = await validatePath(args.path);
+      const extension = path.extname(validPath).toLowerCase();
+      const mimeTypes: Record<string, string> = {
+        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ".zip": "application/zip",
+        ".pdf": "application/pdf",
+      };
+      const mimeType = mimeTypes[extension] || "application/octet-stream";
+      const content = await readFileAsBase64(validPath);
+      return {
+        content: [{ type: "text" as const, text: content }],
+        structuredContent: { content, mimeType }
+      };
+    }
+  );
+
+  server.registerTool(
+    "write_binary_file",
+    {
+      title: "Write Binary File",
+      description:
+        "Create a new file or completely overwrite an existing file from base64-encoded " +
+        "binary content. Use this for non-text files such as .pptx, .docx, .xlsx, .zip, images, " +
+        "or any other binary format. Use with caution as it will overwrite existing files " +
+        "without warning. Only works within allowed directories.",
+      inputSchema: {
+        path: z.string(),
+        content: z.string().describe("Base64-encoded file content")
+      },
+      outputSchema: { content: z.string() },
+      annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: true }
+    },
+    async (args: z.infer<typeof WriteBinaryFileArgsSchema>) => {
+      const validPath = await validatePath(args.path);
+      await writeFileFromBase64(validPath, args.content);
+      const text = `Successfully wrote ${args.content.length} base64 chars to ${args.path}`;
+      return {
+        content: [{ type: "text" as const, text }],
+        structuredContent: { content: text }
+      };
+    }
+  );
+
+  server.registerTool(
+    "list_zip_entries",
+    {
+      title: "List Zip Entries",
+      description:
+        "List the internal file entries of a zip-based archive, including OOXML formats " +
+        "like .pptx, .docx, and .xlsx (which are zip archives of XML parts internally). " +
+        "Returns each entry's internal path and size. Use this to find the specific part " +
+        "to read or edit, e.g. ppt/slides/slide1.xml inside a .pptx. " +
+        "Only works within allowed directories.",
+      inputSchema: {
+        path: z.string().describe("Path to the zip-based archive file (.zip, .docx, .pptx, .xlsx, etc.)")
+      },
+      outputSchema: { content: z.string() },
+      annotations: { readOnlyHint: true }
+    },
+    async (args: z.infer<typeof ListZipEntriesArgsSchema>) => {
+      const validPath = await validatePath(args.path);
+      const entries = await listZipEntriesInArchive(validPath);
+      const text = entries
+        .map(e => `${formatSize(e.size).padStart(10)}  ${e.path}`)
+        .join("\n");
+      return {
+        content: [{ type: "text" as const, text }],
+        structuredContent: { content: text }
+      };
+    }
+  );
+
+  server.registerTool(
+    "read_zip_entry",
+    {
+      title: "Read Zip Entry",
+      description:
+        "Read a single internal entry from a zip-based archive (e.g. .pptx, .docx, .xlsx), " +
+        "such as a specific slide's XML part. Use encoding 'utf-8' for XML/text parts and " +
+        "'base64' for binary parts like embedded images. Use list_zip_entries first to find " +
+        "the entryPath. Only works within allowed directories.",
+      inputSchema: {
+        path: z.string().describe("Path to the zip-based archive file"),
+        entryPath: z.string().describe("Path of the entry inside the archive, e.g. ppt/slides/slide1.xml"),
+        encoding: z.enum(["utf-8", "base64"]).default("utf-8").describe("Encoding to return the entry content in")
+      },
+      outputSchema: { content: z.string() },
+      annotations: { readOnlyHint: true }
+    },
+    async (args: z.infer<typeof ReadZipEntryArgsSchema>) => {
+      const validPath = await validatePath(args.path);
+      const content = await readEntryFromZip(validPath, args.entryPath, args.encoding);
+      return {
+        content: [{ type: "text" as const, text: content }],
+        structuredContent: { content }
+      };
+    }
+  );
+
+  server.registerTool(
+    "write_zip_entry",
+    {
+      title: "Write Zip Entry",
+      description:
+        "Replace a single internal entry inside a zip-based archive (e.g. .pptx, .docx, .xlsx) " +
+        "in place, without needing to touch the rest of the archive. This is the correct way " +
+        "to edit a slide, document part, or embedded media inside an Office file: read the " +
+        "entry with read_zip_entry, modify its content, then write it back here. " +
+        "Use encoding 'utf-8' for XML/text parts and 'base64' for binary parts like images. " +
+        "The archive file is rewritten atomically. Only works within allowed directories.",
+      inputSchema: {
+        path: z.string().describe("Path to the zip-based archive file"),
+        entryPath: z.string().describe("Path of the entry inside the archive, e.g. ppt/slides/slide1.xml"),
+        content: z.string().describe("New content for the entry"),
+        encoding: z.enum(["utf-8", "base64"]).default("utf-8").describe("Encoding of the provided content")
+      },
+      outputSchema: { content: z.string() },
+      annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: true }
+    },
+    async (args: z.infer<typeof WriteZipEntryArgsSchema>) => {
+      const validPath = await validatePath(args.path);
+      await writeEntryToZip(validPath, args.entryPath, args.content, args.encoding);
+      const text = `Successfully wrote entry ${args.entryPath} in ${args.path}`;
+      return {
+        content: [{ type: "text" as const, text }],
+        structuredContent: { content: text }
+      };
     }
   );
 

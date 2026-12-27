@@ -4,6 +4,7 @@ import os from 'os';
 import { randomBytes } from 'crypto';
 import { diffLines, createTwoFilesPatch } from 'diff';
 import { minimatch } from 'minimatch';
+import { unzipSync, zipSync, strToU8, strFromU8 } from 'fflate';
 import { normalizePath, expandHome } from './path-utils.js';
 import { isPathWithinAllowedDirectories } from './path-validation.js';
 
@@ -389,4 +390,92 @@ export async function searchFilesWithValidation(
 
   await search(rootPath);
   return results;
+}
+
+// Binary File Operations
+
+export async function readFileAsBase64(filePath: string): Promise<string> {
+  const buffer = await fs.readFile(filePath);
+  return buffer.toString('base64');
+}
+
+export async function writeFileFromBase64(filePath: string, base64Content: string): Promise<void> {
+  const buffer = Buffer.from(base64Content, 'base64');
+  try {
+    await fs.writeFile(filePath, buffer, { flag: 'wx' });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      const tempPath = `${filePath}.${randomBytes(16).toString('hex')}.tmp`;
+      try {
+        await fs.writeFile(tempPath, buffer);
+        await fs.rename(tempPath, filePath);
+      } catch (renameError) {
+        try {
+          await fs.unlink(tempPath);
+        } catch {}
+        throw renameError;
+      }
+    } else {
+      throw error;
+    }
+  }
+}
+
+// Zip Archive Operations (for OOXML formats: .docx, .pptx, .xlsx, and plain .zip)
+
+export interface ZipEntryInfo {
+  path: string;
+  size: number;
+}
+
+export async function listZipEntriesInArchive(filePath: string): Promise<ZipEntryInfo[]> {
+  const buffer = await fs.readFile(filePath);
+  const unzipped = unzipSync(new Uint8Array(buffer));
+  return Object.entries(unzipped)
+    .filter(([entryPath]) => !entryPath.endsWith('/'))
+    .map(([entryPath, data]) => ({ path: entryPath, size: data.length }));
+}
+
+export async function readEntryFromZip(
+  filePath: string,
+  entryPath: string,
+  encoding: 'utf-8' | 'base64'
+): Promise<string> {
+  const buffer = await fs.readFile(filePath);
+  const unzipped = unzipSync(new Uint8Array(buffer));
+  const entryData = unzipped[entryPath];
+  if (!entryData) {
+    throw new Error(`Entry not found in archive: ${entryPath}`);
+  }
+  return encoding === 'utf-8'
+    ? strFromU8(entryData)
+    : Buffer.from(entryData).toString('base64');
+}
+
+export async function writeEntryToZip(
+  filePath: string,
+  entryPath: string,
+  content: string,
+  encoding: 'utf-8' | 'base64'
+): Promise<void> {
+  const originalBuffer = await fs.readFile(filePath);
+  const unzipped = unzipSync(new Uint8Array(originalBuffer));
+
+  unzipped[entryPath] = encoding === 'utf-8'
+    ? strToU8(content)
+    : new Uint8Array(Buffer.from(content, 'base64'));
+
+  const rezipped = zipSync(unzipped, { level: 6 });
+  const newBuffer = Buffer.from(rezipped);
+
+  const tempPath = `${filePath}.${randomBytes(16).toString('hex')}.tmp`;
+  try {
+    await fs.writeFile(tempPath, newBuffer);
+    await fs.rename(tempPath, filePath);
+  } catch (error) {
+    try {
+      await fs.unlink(tempPath);
+    } catch {}
+    throw error;
+  }
 }
